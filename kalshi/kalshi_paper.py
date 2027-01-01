@@ -10,6 +10,12 @@ any real edge after fees.  NO REAL MONEY. No Kalshi account or API key needed.
                side the market favors (the pricier one). In the Dec 2026
                backtest this was the only strategy that didn't lose money
                (+0.15c/contract over 340 trades - too small to call real yet).
+  * fav1m_maker - same idea, but as a RESTING limit order ("maker"): with
+               1-2 minutes left it bids 1c under the favorite's ask and only
+               counts as filled if the market later trades THROUGH that price.
+               Maker fills pay no fee on this series. It also tracks whether
+               filled orders win less often than unfilled ones (adverse
+               selection), which is what sank this idea in other people's tests.
   * coinflip - picks Yes or No at random once per market.  This is the
                "do nothing smart" baseline.  If "fav1m" can't beat it, there's
                no edge.
@@ -31,6 +37,8 @@ CONTRACTS       = 10       # paper contracts per trade (each pays $1 if right)
 EDGE            = 0.05     # model must beat ask+fee by 5 cents to trade
 TRADE_WINDOW    = (90, 600)  # coin flip trades with 1.5 to 10 minutes left
 FAV_WINDOW      = (40, 75)   # fav1m buys the favorite with ~1 minute left
+MAKER_WINDOW    = (60, 120)  # fav1m_maker places its resting bid with 1-2 minutes left
+MAKER_IMPROVE   = 0.01       # bid this far under the ask (never below the best bid)
 START_BANKROLL  = 500.0    # pretend starting balance for the equity curve
 FEE_RATE        = 0.07     # Kalshi taker fee: ceil(0.07 * C * P * (1-P))
 PORT            = 8765
@@ -51,6 +59,8 @@ CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY, strategy TEXT,
   ticker TEXT, side TEXT, contracts INT, price REAL, fee REAL, opened_ts REAL,
   model_p REAL, btc REAL, strike REAL, close_ts REAL, result TEXT,
   pnl REAL, settled_ts REAL);
+CREATE TABLE IF NOT EXISTS maker_orders(ticker TEXT PRIMARY KEY, side TEXT,
+  limit_px REAL, placed_ts REAL, close_ts REAL, filled_ts REAL, result TEXT);
 CREATE INDEX IF NOT EXISTS snap_ts ON snapshots(ts);
 """)
 db.commit()
@@ -186,11 +196,46 @@ def maybe_trade(mk, btc, p, secs_left):
         side = "yes" if ya >= na else "no"
         open_trade("fav1m", mk, side, ya if side == "yes" else na, p, btc)
 
+    # fav1m_maker: rest a bid for the favorite 1c under its ask
+    lo, hi = MAKER_WINDOW
+    if lo <= secs_left <= hi and ok(ya) and ok(na) and mk["yes_bid"] is not None \
+            and mk["no_bid"] is not None and not db.execute(
+            "SELECT 1 FROM maker_orders WHERE ticker=?", (mk["ticker"],)).fetchone():
+        side = "yes" if ya >= na else "no"
+        ask, bid = (ya, mk["yes_bid"]) if side == "yes" else (na, mk["no_bid"])
+        limit = round(max(bid, ask - MAKER_IMPROVE), 2)
+        db.execute("INSERT INTO maker_orders(ticker,side,limit_px,placed_ts,close_ts) "
+                   "VALUES(?,?,?,?,?)", (mk["ticker"], side, limit, time.time(), mk["close_ts"]))
+        print(f"   .. PAPER fav1m_maker RESTS bid {CONTRACTS} {side.upper()} @ {limit*100:.0f}c "
+              f"(ask {ask*100:.0f}c)")
+
     # coin-flip baseline (one per market, first chance it gets)
     lo, hi = TRADE_WINDOW
     if lo <= secs_left <= hi and ok(ya) and ok(na) and not has_trade("coinflip", mk["ticker"]):
         side = random.choice(["yes", "no"])
         open_trade("coinflip", mk, side, ya if side == "yes" else na, p, btc)
+
+
+def check_maker_fills(mk, p, btc):
+    """A resting bid only fills once someone sells THROUGH it: the ask for our
+    side drops below our limit. Touching the price isn't enough (we'd be in a
+    queue behind other bids). Fills pay no fee on this series."""
+    if time.time() >= mk["close_ts"]:
+        return
+    o = db.execute("SELECT side, limit_px FROM maker_orders WHERE ticker=? AND filled_ts IS NULL",
+                   (mk["ticker"],)).fetchone()
+    if not o:
+        return
+    side, limit = o
+    ask = mk["yes_ask"] if side == "yes" else mk["no_ask"]
+    if ask is not None and ask < limit - 1e-9:
+        db.execute("UPDATE maker_orders SET filled_ts=? WHERE ticker=?", (time.time(), mk["ticker"]))
+        db.execute("INSERT INTO trades(strategy,ticker,side,contracts,price,fee,opened_ts,"
+                   "model_p,btc,strike,close_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   ("fav1m_maker", mk["ticker"], side, CONTRACTS, limit, 0.0, time.time(),
+                    p, btc, mk["strike"], mk["close_ts"]))
+        print(f"   >> PAPER fav1m_maker FILLED {CONTRACTS} {side.upper()} @ {limit*100:.0f}c  "
+              f"(ask traded through to {ask*100:.0f}c)  fee $0.00")
 
 
 def settle():
@@ -205,6 +250,7 @@ def settle():
         if not res:
             continue
         db.execute("UPDATE markets SET result=? WHERE ticker=?", (res, ticker))
+        db.execute("UPDATE maker_orders SET result=? WHERE ticker=?", (res, ticker))
         for tid, side, c, price, fee in db.execute(
                 "SELECT id,side,contracts,price,fee FROM trades WHERE ticker=? "
                 "AND result IS NULL", (ticker,)).fetchall():
@@ -236,6 +282,7 @@ def record_once():
         if 290 <= secs_left <= 310 and p is not None and mk["yes_bid"] and mk["yes_ask"]:
             db.execute("UPDATE markets SET mkt_p5=?, model_p5=? WHERE ticker=? AND mkt_p5 IS NULL",
                        ((mk["yes_bid"] + mk["yes_ask"]) / 2, p, mk["ticker"]))
+        check_maker_fills(mk, p, btc)
         maybe_trade(mk, btc, p, secs_left)
         settle()
         db.commit()
@@ -271,9 +318,10 @@ def state():
         first = db.execute("SELECT MIN(ts) FROM snapshots").fetchone()[0]
         n_snap = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
         n_mk = db.execute("SELECT COUNT(*) FROM markets WHERE result IS NOT NULL").fetchone()[0]
+        mo = db.execute("SELECT side, filled_ts, result FROM maker_orders WHERE result IS NOT NULL").fetchall()
 
     stats = {}
-    for s in ("fav1m", "coinflip"):
+    for s in ("fav1m", "fav1m_maker", "coinflip"):
         tr = [t for t in trades if t["strategy"] == s]
         done = [t for t in tr if t["pnl"] is not None]
         wins = sum(1 for t in done if t["side"] == t["result"])
@@ -297,6 +345,13 @@ def state():
                     "fees": round(sum(t["fee"] for t in tr), 2),
                     "staked": round(sum(t["contracts"] * t["price"] for t in tr), 2),
                     "curve": curve}
+    # maker fill quality: do filled orders win less often than unfilled ones?
+    filled = [r for r in mo if r[1] is not None]
+    unfilled = [r for r in mo if r[1] is None]
+    wr = lambda rows: (sum(1 for sd, _, res in rows if sd == res) / len(rows)) if rows else None
+    stats["fav1m_maker"]["maker"] = {"placed": len(mo), "filled": len(filled),
+                                     "fill_rate": len(filled) / len(mo) if mo else None,
+                                     "win_filled": wr(filled), "win_unfilled": wr(unfilled)}
     brier = None
     if mk:
         y = lambda r: 1.0 if r == "yes" else 0.0
@@ -361,10 +416,11 @@ th{color:var(--dim);font-weight:normal}td:first-child,th:first-child{text-align:
  <div class="card c8"><div class="k">BTC price - last hour (dashed = current target)</div><canvas id="px" style="width:100%;height:220px"></canvas></div>
  <div class="card c4"><div class="k">Verdict so far</div><div class="verdict" id="verdict" style="margin-top:8px">Collecting data...</div></div>
 
- <div class="card c6" id="st-fav1m"></div>
- <div class="card c6" id="st-coinflip"></div>
+ <div class="card c4" id="st-fav1m"></div>
+ <div class="card c4" id="st-fav1m_maker"></div>
+ <div class="card c4" id="st-coinflip"></div>
 
- <div class="card c8"><div class="k">Paper bankroll (settled trades)</div><canvas id="eq" style="width:100%;height:220px"></canvas><div class="s"><span style="color:#4ea8ff">&#9632; 1-min favorite</span> &nbsp; <span style="color:#ff5c6c">&#9632; coin flip</span> &nbsp; <span style="color:#7d8fa3">- - starting bankroll</span></div></div>
+ <div class="card c8"><div class="k">Paper bankroll (settled trades)</div><canvas id="eq" style="width:100%;height:220px"></canvas><div class="s"><span style="color:#4ea8ff">&#9632; 1-min favorite</span> &nbsp; <span style="color:#2fd38a">&#9632; maker</span> &nbsp; <span style="color:#ff5c6c">&#9632; coin flip</span> &nbsp; <span style="color:#7d8fa3">- - starting bankroll</span></div></div>
  <div class="card c4"><div class="k">Who predicts better? (at 5 min left)</div><div id="brier" style="margin-top:8px" class="verdict">Needs a few settled markets.</div></div>
 
  <div class="card c12"><div class="k">Recent paper trades</div>
@@ -424,9 +480,12 @@ async function tick_(){
  $('since').textContent=d.since?`recording since ${new Date(d.since*1000).toLocaleString()} - ${d.n_snap} snapshots - ${d.n_markets} markets settled`:'';
  draw($('px'),[{data:d.btc,color:'#2fd38a'}],[{y:L&&L.strike,color:'#f5c451'}],t,k$);
  const b=d.settings.bankroll;
- $('st-fav1m').innerHTML=stat('fav1m','Strategy: 1-MIN FAVORITE (buys the pricier side with ~1 min left)',d.stats.fav1m,b);
+ $('st-fav1m').innerHTML=stat('fav1m','1-MIN FAVORITE (pays the ask + fee)',d.stats.fav1m,b);
+ const M=d.stats.fav1m_maker, mk=M.maker||{};
+ $('st-fav1m_maker').innerHTML=stat('fav1m_maker','MAKER FAVORITE (resting bid, no fee)',M,b)+
+  `<div class="s" style="margin-top:8px">Bids placed ${mk.placed||0} - filled ${pct(mk.fill_rate)}<br>Filled bids won ${pct(mk.win_filled)} vs unfilled would have won ${pct(mk.win_unfilled)}${(mk.win_filled!=null&&mk.win_unfilled!=null&&mk.win_filled<mk.win_unfilled)?' <b style="color:#ff5c6c">(adverse selection)</b>':''}</div>`;
  $('st-coinflip').innerHTML=stat('coinflip','Baseline: COIN FLIP (random side, every market)',d.stats.coinflip,b);
- draw($('eq'),[{data:d.stats.fav1m.curve,color:'#4ea8ff'},{data:d.stats.coinflip.curve,color:'#ff5c6c'}],[{y:b,color:'#7d8fa3'}],t,k$);
+ draw($('eq'),[{data:d.stats.fav1m.curve,color:'#4ea8ff'},{data:d.stats.fav1m_maker.curve,color:'#2fd38a'},{data:d.stats.coinflip.curve,color:'#ff5c6c'}],[{y:b,color:'#7d8fa3'}],t,k$);
  if(d.brier){const B=d.brier, better=B.model<B.market;
   $('brier').innerHTML=`Brier score over ${B.n} markets (lower = better):<br>Market price: <b>${B.market.toFixed(4)}</b><br>Model: <b>${B.model.toFixed(4)}</b><br><span class="${better?'g':'r'}">${better?'Model is ahead of the market so far.':'The market is a better predictor than the model.'}</span>`;}
  const m=d.stats.fav1m,f=d.stats.coinflip;
