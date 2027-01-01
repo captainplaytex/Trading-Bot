@@ -1,6 +1,8 @@
-# Kalshi BTC 15-minute paper trader (`kalshi/`)
+# Kalshi crypto 15-minute paper trader (`kalshi/`)
 
-Tools for testing strategies on Kalshi's "Bitcoin up or down in 15 minutes" markets (series `KXBTC15M`) **without real money**.
+Tools for testing strategies on Kalshi's "up or down in 15 minutes" crypto markets **without real money**. It covers five coins: BTC, ETH, XRP, SOL and DOGE (series `KXBTC15M`, `KXETH15M`, `KXXRP15M`, `KXSOL15M`, `KXDOGE15M`).
+
+Five coins give about 5× the trades per day. Crypto coins tend to move together, though, so that's less than 5× the independent evidence. Both tools break results down by coin, and a strategy that works on most coins is more believable than one that works on only one.
 
 - **`kalshi_backtest.py`** replays strategies against real, already-settled 15-minute windows (Kalshi's public price history plus Coinbase BTC prices) and tells you whether any of them would have made money after fees, and whether the result is real or just luck.
 - **`kalshi_paper.py`** paper-trades live markets and shows a dashboard at http://localhost:8765.
@@ -13,7 +15,7 @@ No Kalshi account, API key or installs needed. Both scripts use plain Python 3.9
 
 | File | What it does |
 | --- | --- |
-| `1 - Run backtest.bat` | Downloads the last 14 days of settled markets and opens a report in your browser |
+| `1 - Run backtest.bat` | Downloads the last 14 days of settled markets for all 5 coins and opens a report in your browser. The first run takes roughly 10–20 minutes; later runs use the cache |
 | `2 - Start paper trader.bat` | Starts live paper trading and opens the dashboard. Leave the window open |
 
 If Python is missing, the launcher opens python.org. Use the **standalone installer** and check **"Add python.exe to PATH"**.
@@ -22,7 +24,8 @@ If Python is missing, the launcher opens python.org. Use the **standalone instal
 
 ```bash
 cd kalshi
-python3 kalshi_backtest.py --days 14     # backtest
+python3 kalshi_backtest.py --days 14     # backtest, all 5 coins
+python3 kalshi_backtest.py --coins BTC,ETH   # just some coins
 python3 kalshi_paper.py                  # paper trader -> http://localhost:8765
 ```
 
@@ -38,7 +41,7 @@ python3 kalshi_paper.py                  # paper trader -> http://localhost:8765
 
 It also runs a **walk-forward check**: it splits the data into an older and a newer half, picks the best strategy on the older half only, and reports how that pick did on the newer half. Trust the newer-half number. The older-half number is where the strategy was chosen, so it's flattered by luck.
 
-Settings such as contracts per trade, fees, slippage and trade windows are at the top of each script.
+To drop a coin, comment out its line in `COINS` at the top of either script. Settings such as contracts per trade, fees, slippage and trade windows are at the top of each script.
 
 ## Results so far
 

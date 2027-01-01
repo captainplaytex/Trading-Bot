@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Kalshi BTC 15-minute paper trader
-=================================
-Records Kalshi's "BTC up or down in 15 min" markets (series KXBTC15M) plus the
-live BTC price, and PAPER-trades two strategies so you can see whether there is
-any real edge after fees.  NO REAL MONEY. No Kalshi account or API key needed.
+Kalshi crypto 15-minute paper trader
+====================================
+Records Kalshi's "up or down in 15 min" markets for BTC, ETH, XRP, SOL and DOGE
+(series KXBTC15M, KXETH15M, ...) plus each coin's live price, and PAPER-trades
+three strategies on every coin so you can see whether there is any real edge
+after fees. Five coins = about 5x the trades per day (coins move together, so
+it's less than 5x the independent evidence).  NO REAL MONEY. No Kalshi account or API key needed.
 
   * fav1m    - with about 1 minute left in each 15-minute window, buys whichever
                side the market favors (the pricier one). In the Dec 2026
@@ -28,6 +30,7 @@ Only needs Python 3.9+ - no installs.
 """
 
 import json, math, random, sqlite3, threading, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -43,7 +46,17 @@ START_BANKROLL  = 500.0    # pretend starting balance for the equity curve
 FEE_RATE        = 0.07     # Kalshi taker fee: ceil(0.07 * C * P * (1-P))
 PORT            = 8765
 DB_FILE         = "kalshi_paper.db"
-SERIES          = "KXBTC15M"
+# Kalshi 15-minute up/down series, and where to read each coin's spot price.
+# Comment out a line to stop trading that coin.
+COINS = {
+    "BTC":  {"series": "KXBTC15M",  "coinbase": "BTC-USD",  "kraken": "XBTUSD", "bitstamp": "btcusd"},
+    "ETH":  {"series": "KXETH15M",  "coinbase": "ETH-USD",  "kraken": "ETHUSD", "bitstamp": "ethusd"},
+    "XRP":  {"series": "KXXRP15M",  "coinbase": "XRP-USD",  "kraken": "XRPUSD", "bitstamp": "xrpusd"},
+    "SOL":  {"series": "KXSOL15M",  "coinbase": "SOL-USD",  "kraken": "SOLUSD", "bitstamp": "solusd"},
+    "DOGE": {"series": "KXDOGE15M", "coinbase": "DOGE-USD", "kraken": "XDGUSD", "bitstamp": "dogeusd"},
+}
+SERIES_TO_COIN = {c["series"]: k for k, c in COINS.items()}
+SERIES          = "KXBTC15M"   # the coin shown in the dashboard's live header
 KALSHI          = "https://api.elections.kalshi.com/trade-api/v2"
 # ---------------------------------------------------------------------------
 
@@ -81,15 +94,14 @@ def kalshi_fee(contracts, price):
     return math.ceil(FEE_RATE * contracts * price * (1 - price) * 100 - 1e-9) / 100
 
 
-# --------------------------- BTC price feeds -------------------------------
-def btc_price():
+# --------------------------- spot price feeds ------------------------------
+def spot_price(coin):
+    c = COINS[coin]
     feeds = [
-        ("https://api.exchange.coinbase.com/products/BTC-USD/ticker",
-         lambda j: j["price"]),
-        ("https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
+        (f"https://api.exchange.coinbase.com/products/{c['coinbase']}/ticker", lambda j: j["price"]),
+        (f"https://api.kraken.com/0/public/Ticker?pair={c['kraken']}",
          lambda j: list(j["result"].values())[0]["c"][0]),
-        ("https://www.bitstamp.net/api/v2/ticker/btcusd/",
-         lambda j: j["last"]),
+        (f"https://www.bitstamp.net/api/v2/ticker/{c['bitstamp']}/", lambda j: j["last"]),
     ]
     prices = []
     for url, pick in feeds:
@@ -103,6 +115,10 @@ def btc_price():
     return prices[len(prices) // 2], len(prices)   # median of what answered
 
 
+def coin_of(ticker):
+    return SERIES_TO_COIN.get(ticker.split("-")[0], ticker.split("-")[0])
+
+
 # ------------------------------ Kalshi -------------------------------------
 def dollars(m, name):
     """Kalshi now sends prices as dollar strings (yes_ask_dollars); fall back to
@@ -114,8 +130,8 @@ def dollars(m, name):
     return float(v) / 100 if v not in (None, "") else None
 
 
-def current_market():
-    j = get_json(f"{KALSHI}/markets?series_ticker={SERIES}&status=open&limit=20")
+def current_market(series=SERIES):
+    j = get_json(f"{KALSHI}/markets?series_ticker={series}&status=open&limit=20")
     now = time.time()
     live = [m for m in j.get("markets", []) if iso_to_ts(m["close_time"]) > now]
     if not live:
@@ -144,10 +160,10 @@ def norm_cdf(x):
     return 0.5 * (1 + math.erf(x / math.sqrt(2)))
 
 
-def vol_per_sec():
-    """Realized BTC volatility from the last 30 min of our own snapshots."""
+def vol_per_sec(series=SERIES):
+    """Realized volatility of this coin from the last 30 min of our own snapshots."""
     rows = db.execute("SELECT ts, btc FROM snapshots WHERE ts > ? AND btc IS NOT NULL "
-                      "ORDER BY ts", (time.time() - 1800,)).fetchall()
+                      "AND ticker LIKE ? ORDER BY ts", (time.time() - 1800, series + "-%")).fetchall()
     ss = dt = 0.0
     for (t0, p0), (t1, p1) in zip(rows, rows[1:]):
         if 0 < t1 - t0 < 60 and p0 and p1:
@@ -158,13 +174,13 @@ def vol_per_sec():
     return max(math.sqrt(ss / dt), 0.2 / math.sqrt(365 * 24 * 3600))
 
 
-def model_prob_yes(btc, strike, secs_left):
+def model_prob_yes(btc, strike, secs_left, series=SERIES):
     """P(final 60s average >= strike). Averaging the last minute removes about
     2/3 of that minute's variance, so effective time is (T - 40s)."""
     if not (btc and strike) or secs_left <= 0:
         return None
     t_eff = max(secs_left - 40, 1)
-    sigma = vol_per_sec() * math.sqrt(t_eff)
+    sigma = vol_per_sec(series) * math.sqrt(t_eff)
     return norm_cdf(math.log(btc / strike) / sigma)
 
 
@@ -262,35 +278,46 @@ def settle():
 
 
 # ------------------------------- loop --------------------------------------
+def fetch_coin(coin):
+    """Network part for one coin (runs in parallel): spot price + current market."""
+    try:
+        spot, n = spot_price(coin)
+        mk = current_market(COINS[coin]["series"])
+        return coin, spot, n, mk, None
+    except Exception as e:
+        return coin, None, 0, None, e
+
+
 def record_once():
-    btc, n = btc_price()
-    mk = current_market()
-    if not mk:
-        print(f"{time.strftime('%H:%M:%S')}  no open {SERIES} market right now")
-        return
-    secs_left = mk["close_ts"] - time.time()
-    p = model_prob_yes(btc, mk["strike"], secs_left)
+    with ThreadPoolExecutor(max_workers=len(COINS)) as ex:
+        results = list(ex.map(fetch_coin, COINS))
+    lines = []
     with lock:
-        db.execute("INSERT INTO snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                   (time.time(), mk["ticker"], secs_left, btc, n, mk["strike"],
-                    mk["yes_bid"], mk["yes_ask"], mk["no_bid"], mk["no_ask"], p))
-        db.execute("INSERT OR IGNORE INTO markets(ticker,close_ts,strike) VALUES(?,?,?)",
-                   (mk["ticker"], mk["close_ts"], mk["strike"]))
-        if mk["strike"] is not None:
-            db.execute("UPDATE markets SET strike=? WHERE ticker=?", (mk["strike"], mk["ticker"]))
-        # remember market vs model estimate at ~5 min left (for the scorecard)
-        if 290 <= secs_left <= 310 and p is not None and mk["yes_bid"] and mk["yes_ask"]:
-            db.execute("UPDATE markets SET mkt_p5=?, model_p5=? WHERE ticker=? AND mkt_p5 IS NULL",
-                       ((mk["yes_bid"] + mk["yes_ask"]) / 2, p, mk["ticker"]))
-        check_maker_fills(mk, p, btc)
-        maybe_trade(mk, btc, p, secs_left)
+        for coin, spot, n, mk, err in results:
+            if err or not mk:
+                lines.append(f"{coin}: {'error ' + str(err)[:40] if err else 'no open market'}")
+                continue
+            secs_left = mk["close_ts"] - time.time()
+            p = model_prob_yes(spot, mk["strike"], secs_left, COINS[coin]["series"])
+            db.execute("INSERT INTO snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       (time.time(), mk["ticker"], secs_left, spot, n, mk["strike"],
+                        mk["yes_bid"], mk["yes_ask"], mk["no_bid"], mk["no_ask"], p))
+            db.execute("INSERT OR IGNORE INTO markets(ticker,close_ts,strike) VALUES(?,?,?)",
+                       (mk["ticker"], mk["close_ts"], mk["strike"]))
+            if mk["strike"] is not None:
+                db.execute("UPDATE markets SET strike=? WHERE ticker=?", (mk["strike"], mk["ticker"]))
+            if 290 <= secs_left <= 310 and p is not None and mk["yes_bid"] and mk["yes_ask"]:
+                db.execute("UPDATE markets SET mkt_p5=?, model_p5=? WHERE ticker=? AND mkt_p5 IS NULL",
+                           ((mk["yes_bid"] + mk["yes_ask"]) / 2, p, mk["ticker"]))
+            check_maker_fills(mk, p, spot)
+            maybe_trade(mk, spot, p, secs_left)
+            f = lambda v: "--" if v is None else f"{v*100:.0f}c"
+            lines.append(f"{coin} {f(mk['yes_bid'])}/{f(mk['yes_ask'])}")
+            left = secs_left
         settle()
         db.commit()
-    f = lambda v: "--" if v is None else f"{v*100:.0f}c"
-    print(f"{time.strftime('%H:%M:%S')}  BTC ${btc:,.2f} ({n}/3 feeds) | {mk['ticker']} "
-          f"target {mk['strike'] if mk['strike'] else '?'} | Yes {f(mk['yes_bid'])}/{f(mk['yes_ask'])} "
-          f"| model {'--' if p is None else f'{p*100:.0f}%'} | {secs_left/60:.1f}m left"
-          if btc else f"{time.strftime('%H:%M:%S')}  no BTC price feeds answered")
+    print(f"{time.strftime('%H:%M:%S')}  " + " | ".join(lines) +
+          (f" | {left/60:.1f}m left" if 'left' in locals() else ""))
 
 
 def loop():
@@ -305,11 +332,12 @@ def loop():
 # ----------------------------- dashboard -----------------------------------
 def state():
     with lock:
-        last = db.execute("SELECT * FROM snapshots ORDER BY ts DESC LIMIT 1").fetchone()
+        last = db.execute("SELECT * FROM snapshots WHERE ticker LIKE ? ORDER BY ts DESC LIMIT 1",
+                          (SERIES + "-%",)).fetchone()
         cols = [d[0] for d in db.execute("SELECT * FROM snapshots LIMIT 0").description]
         live = dict(zip(cols, last)) if last else None
         btc_series = db.execute("SELECT ts, btc FROM snapshots WHERE ts > ? AND btc IS NOT NULL "
-                                "ORDER BY ts", (time.time() - 3600,)).fetchall()
+                                "AND ticker LIKE ? ORDER BY ts", (time.time() - 3600, SERIES + "-%")).fetchall()
         tcols = [d[0] for d in db.execute("SELECT * FROM trades LIMIT 0").description]
         trades = [dict(zip(tcols, r)) for r in
                   db.execute("SELECT * FROM trades ORDER BY opened_ts").fetchall()]
@@ -352,6 +380,12 @@ def state():
     stats["fav1m_maker"]["maker"] = {"placed": len(mo), "filled": len(filled),
                                      "fill_rate": len(filled) / len(mo) if mo else None,
                                      "win_filled": wr(filled), "win_unfilled": wr(unfilled)}
+    # per-coin breakdown of settled trades
+    by_coin = {}
+    for t in trades:
+        if t["pnl"] is None: continue
+        d = by_coin.setdefault(t["strategy"], {}).setdefault(coin_of(t["ticker"]), {"n": 0, "pnl": 0.0, "wins": 0})
+        d["n"] += 1; d["pnl"] = round(d["pnl"] + t["pnl"], 2); d["wins"] += t["side"] == t["result"]
     brier = None
     if mk:
         y = lambda r: 1.0 if r == "yes" else 0.0
@@ -359,7 +393,7 @@ def state():
                  "market": sum((p - y(r)) ** 2 for r, p, _ in mk) / len(mk),
                  "model": sum((q - y(r)) ** 2 for r, _, q in mk) / len(mk)}
     return {"now": time.time(), "live": live, "btc": btc_series, "stats": stats,
-            "trades": trades[-40:][::-1], "brier": brier, "since": first,
+            "trades": trades[-40:][::-1], "brier": brier, "by_coin": by_coin, "coins": list(COINS), "since": first,
             "n_snap": n_snap, "n_markets": n_mk,
             "settings": {"contracts": CONTRACTS, "edge": EDGE, "bankroll": START_BANKROLL}}
 
@@ -382,7 +416,7 @@ class Handler(BaseHTTPRequestHandler):
 
 DASHBOARD = r"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Kalshi BTC 15m - Paper Trader</title>
+<title>Kalshi crypto 15m - Paper Trader</title>
 <style>
 :root{--bg:#0b0f14;--card:#121821;--line:#1f2a37;--txt:#d6e2ee;--dim:#7d8fa3;
 --g:#2fd38a;--r:#ff5c6c;--b:#4ea8ff;--y:#f5c451}
@@ -405,10 +439,10 @@ th{color:var(--dim);font-weight:normal}td:first-child,th:first-child{text-align:
 .bar>div{height:100%;background:var(--b)}
 .verdict{font-size:13px;line-height:1.6}
 </style></head><body>
-<header><h1>KALSHI // BTC 15-MIN // PAPER TRADER</h1>
+<header><h1>KALSHI // CRYPTO 15-MIN // PAPER TRADER</h1>
 <span class="tag">PAPER ONLY - NO REAL MONEY</span><span id="since" class="s"></span></header>
 <main>
- <div class="card c3"><div class="k">BTC (median of feeds)</div><div class="v" id="btc">--</div><div class="s" id="feeds"></div></div>
+ <div class="card c3"><div class="k">BTC (median of feeds) - header shows BTC; all coins trade</div><div class="v" id="btc">--</div><div class="s" id="feeds"></div></div>
  <div class="card c3"><div class="k">Target / market</div><div class="v" id="strike">--</div><div class="s" id="ticker"></div></div>
  <div class="card c3"><div class="k">Yes bid / ask - model</div><div class="v" id="yes">--</div><div class="s" id="model"></div></div>
  <div class="card c3"><div class="k">Time left</div><div class="v" id="left">--</div><div class="bar"><div id="leftbar" style="width:0"></div></div></div>
@@ -419,6 +453,9 @@ th{color:var(--dim);font-weight:normal}td:first-child,th:first-child{text-align:
  <div class="card c4" id="st-fav1m"></div>
  <div class="card c4" id="st-fav1m_maker"></div>
  <div class="card c4" id="st-coinflip"></div>
+
+ <div class="card c12"><div class="k">By coin: settled trades, win rate and P&amp;L per strategy</div>
+ <table id="bycoin"><thead></thead><tbody></tbody></table></div>
 
  <div class="card c8"><div class="k">Paper bankroll (settled trades)</div><canvas id="eq" style="width:100%;height:220px"></canvas><div class="s"><span style="color:#4ea8ff">&#9632; 1-min favorite</span> &nbsp; <span style="color:#2fd38a">&#9632; maker</span> &nbsp; <span style="color:#ff5c6c">&#9632; coin flip</span> &nbsp; <span style="color:#7d8fa3">- - starting bankroll</span></div></div>
  <div class="card c4"><div class="k">Who predicts better? (at 5 min left)</div><div id="brier" style="margin-top:8px" class="verdict">Needs a few settled markets.</div></div>
@@ -494,6 +531,12 @@ async function tick_(){
  else v=`1-min favorite: ${usd(m.pnl)} over ${m.settled} trades (${pct(m.win_rate)} wins). Coin flip: ${usd(f.pnl)}. `+(m.pnl>0&&m.pnl>f.pnl?'<span class="g">Positive so far - keep running it for weeks before trusting it.</span>':'<span class="r">No edge shown. Real money would most likely do the same or worse (slippage, partial fills).</span>');
  v+=`<br><br>Fees so far: ${usd(m.fees+f.fees)} - this is the hurdle every strategy has to clear.`;
  $('verdict').innerHTML=v;
+ {const C=d.coins||[],S=[['fav1m','1-min favorite'],['fav1m_maker','Maker favorite'],['coinflip','Coin flip']];
+  $('bycoin').querySelector('thead').innerHTML='<tr><th>Strategy</th>'+C.map(c=>`<th>${c}</th>`).join('')+'<th>All</th></tr>';
+  $('bycoin').querySelector('tbody').innerHTML=S.map(([k,l])=>{const row=(d.by_coin||{})[k]||{};let N=0,P=0;
+   const cells=C.map(c=>{const x=row[c];if(!x)return '<td>--</td>';N+=x.n;P+=x.pnl;
+    return `<td class="${x.pnl>=0?'g':'r'}">${usd(x.pnl)}<br><span class="s">${x.n} trades - ${Math.round(100*x.wins/x.n)}% won</span></td>`}).join('');
+   return `<tr><td>${l}</td>${cells}<td class="${P>=0?'g':'r'}">${N?usd(P):'--'}<br><span class="s">${N} trades</span></td></tr>`}).join('');}
  $('tr').querySelector('tbody').innerHTML=d.trades.map(x=>`<tr><td>${t(x.opened_ts)}</td><td>${x.strategy}</td><td>${x.ticker}</td><td>${x.side.toUpperCase()}</td><td>${c(x.price)}</td><td>${usd(x.fee)}</td><td>${pct(x.model_p)}</td><td>${x.result?x.result.toUpperCase():'open'}</td><td class="${x.pnl==null?'':x.pnl>=0?'g':'r'}">${x.pnl==null?'--':usd(x.pnl)}</td></tr>`).join('');
 }
 tick_(); setInterval(tick_,3000);
@@ -501,7 +544,7 @@ tick_(); setInterval(tick_,3000);
 
 
 if __name__ == "__main__":
-    print(f"Kalshi {SERIES} paper trader - dashboard at http://localhost:{PORT}  (Ctrl+C to stop)")
+    print(f"Kalshi 15-min paper trader ({', '.join(COINS)}) - dashboard at http://localhost:{PORT}  (Ctrl+C to stop)")
     threading.Thread(target=loop, daemon=True).start()
     try:
         ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

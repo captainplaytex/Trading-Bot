@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Kalshi BTC 15-minute BACKTESTER
-===============================
-Downloads real, already-settled KXBTC15M markets (minute-by-minute Yes bid/ask
-from Kalshi's public API) plus minute-by-minute BTC prices (Coinbase), then
-replays a set of strategies against them with Kalshi's real fees.
+Kalshi crypto 15-minute BACKTESTER
+==================================
+Downloads real, already-settled 15-minute up/down markets for BTC, ETH, XRP,
+SOL and DOGE (minute-by-minute Yes bid/ask from Kalshi's public API) plus each
+coin's minute prices (Coinbase), then replays a set of strategies against them
+with Kalshi's real fees.
 
 It answers one question: "Would any of these have made money, and is the
 result real or just luck?"
@@ -18,6 +19,7 @@ Two honesty checks are built in:
 
 Run:    python kalshi_backtest.py              (last 14 days, default)
         python kalshi_backtest.py --days 30
+        python kalshi_backtest.py --coins BTC,ETH   (just some coins)
 Output: a report in your terminal + backtest_report.html (opens in browser)
 
 First run downloads data (a few minutes - roughly 1 request per window).
@@ -28,23 +30,43 @@ Only needs Python 3.9+ - no installs. No Kalshi account or API key.
 """
 
 import argparse, json, math, random, sqlite3, sys, time, urllib.request, urllib.error
-import webbrowser, os
+import webbrowser, os, threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
+# Kalshi 15-minute series and the Coinbase product used for each coin's spot price
+COINS = {
+    "BTC":  {"series": "KXBTC15M",  "product": "BTC-USD"},
+    "ETH":  {"series": "KXETH15M",  "product": "ETH-USD"},
+    "XRP":  {"series": "KXXRP15M",  "product": "XRP-USD"},
+    "SOL":  {"series": "KXSOL15M",  "product": "SOL-USD"},
+    "DOGE": {"series": "KXDOGE15M", "product": "DOGE-USD"},
+}
+SERIES_TO_COIN = {c["series"]: k for k, c in COINS.items()}
 SERIES     = "KXBTC15M"
 KALSHI     = "https://api.elections.kalshi.com/trade-api/v2"
-COINBASE   = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
+COINBASE   = "https://api.exchange.coinbase.com/products/{product}/candles"
 CONTRACTS  = 10       # per simulated order (fees are rounded up per order)
 FEE_RATE   = 0.07     # Kalshi taker fee: ceil(0.07 * C * P * (1 - P)) to the cent
 SLIPPAGE   = 0.01     # assume you pay 1 cent worse than the quoted ask
-REQ_GAP    = 0.12     # seconds between Kalshi requests (stay well under limits)
+REQ_GAP    = 0.12     # seconds between listing requests
+WORKERS    = 6        # markets downloaded at once
+MAX_RPS    = 10       # overall cap on Kalshi requests per second (their basic limit is 20)
 
 cache = sqlite3.connect("kalshi_backtest_cache.db")
 cache.executescript("""
 CREATE TABLE IF NOT EXISTS markets(ticker TEXT PRIMARY KEY, close_ts REAL, js TEXT);
 CREATE TABLE IF NOT EXISTS candles(ticker TEXT PRIMARY KEY, js TEXT);
 CREATE TABLE IF NOT EXISTS btc(ts INTEGER PRIMARY KEY, close REAL);
+CREATE TABLE IF NOT EXISTS spot(product TEXT, ts INTEGER, close REAL, PRIMARY KEY(product, ts));
 """)
+# carry over BTC prices cached by older versions
+cache.execute("INSERT OR IGNORE INTO spot SELECT 'BTC-USD', ts, close FROM btc")
+cache.commit()
+
+
+def coin_of(ticker):
+    return SERIES_TO_COIN.get(ticker.split("-")[0], ticker.split("-")[0])
 
 
 # ------------------------------ helpers ------------------------------------
@@ -87,11 +109,11 @@ def progress(msg):
 
 
 # ------------------------------ download ------------------------------------
-def fetch_market_list(start_ts):
+def fetch_market_list(series, start_ts):
     """Settled markets from both the live API and the historical archive."""
     found = 0
-    for base in (f"{KALSHI}/markets?series_ticker={SERIES}&status=settled&limit=1000",
-                 f"{KALSHI}/historical/markets?series_ticker={SERIES}&limit=1000"):
+    for base in (f"{KALSHI}/markets?series_ticker={series}&status=settled&limit=1000",
+                 f"{KALSHI}/historical/markets?series_ticker={series}&limit=1000"):
         cursor, pages = "", 0
         while pages < 80:
             j = get_json(base + (f"&cursor={cursor}" if cursor else ""))
@@ -110,27 +132,44 @@ def fetch_market_list(start_ts):
                 found += 1
             cache.commit()
             pages += 1
-            progress(f"Listing settled markets... {found} found")
+            progress(f"Listing settled {series} markets... {found} found")
             cursor = j.get("cursor") or ""
             if not cursor or not ms or older == len(ms):   # past our date range
                 break
     print()
+    if found == 0:
+        print(f"   (no settled {series} markets found - skipping that coin)")
+
+
+_rate_lock = threading.Lock()
+_next_slot = [0.0]
+
+
+def _throttle():
+    """Keep all download threads together under MAX_RPS requests per second."""
+    with _rate_lock:
+        now = time.time()
+        wait = _next_slot[0] - now
+        _next_slot[0] = max(now, _next_slot[0]) + 1.0 / MAX_RPS
+    if wait > 0:
+        time.sleep(wait)
 
 
 def fetch_candles(ticker, open_ts, close_ts):
+    series = ticker.split("-")[0]
     q = f"start_ts={int(open_ts)}&end_ts={int(close_ts)}&period_interval=1"
-    for url in (f"{KALSHI}/series/{SERIES}/markets/{ticker}/candlesticks?{q}",
+    for url in (f"{KALSHI}/series/{series}/markets/{ticker}/candlesticks?{q}",
                 f"{KALSHI}/historical/markets/{ticker}/candlesticks?{q}"):
+        _throttle()
         j = get_json(url)
-        time.sleep(REQ_GAP)
         if j and j.get("candlesticks"):
             return j["candlesticks"]
     return []
 
 
-def fetch_btc(start_ts, end_ts):
-    have = {r[0] for r in cache.execute("SELECT ts FROM btc WHERE ts BETWEEN ? AND ?",
-                                        (start_ts, end_ts))}
+def fetch_spot(product, start_ts, end_ts):
+    have = {r[0] for r in cache.execute("SELECT ts FROM spot WHERE product=? AND ts BETWEEN ? AND ?",
+                                        (product, start_ts, end_ts))}
     t, end_ts = int(start_ts // 60 * 60), int(end_ts)
     chunks = []
     while t < end_ts:
@@ -139,36 +178,56 @@ def fetch_btc(start_ts, end_ts):
         if need > 5: chunks.append((t, e))
         t = e
     for i, (a, b) in enumerate(chunks):
-        progress(f"Downloading BTC minute prices... {i+1}/{len(chunks)}")
+        progress(f"Downloading {product} minute prices... {i+1}/{len(chunks)}")
         s = datetime.fromtimestamp(a, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         e = datetime.fromtimestamp(b, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rows = get_json(f"{COINBASE}?granularity=60&start={s}&end={e}") or []
+        rows = get_json(f"{COINBASE.format(product=product)}?granularity=60&start={s}&end={e}") or []
         # Coinbase rows: [start_time, low, high, open, close, volume]
-        cache.executemany("INSERT OR REPLACE INTO btc VALUES(?,?)",
-                          [(int(r[0]) + 60, float(r[4])) for r in rows])  # key = candle END
+        cache.executemany("INSERT OR REPLACE INTO spot VALUES(?,?,?)",
+                          [(product, int(r[0]) + 60, float(r[4])) for r in rows])  # key = candle END
         cache.commit()
         time.sleep(0.35)
     if chunks: print()
 
 
-def download(days):
+def download(days, coins):
     end_ts = time.time()
     start_ts = end_ts - days * 86400
-    fetch_market_list(start_ts)
-    rows = cache.execute("SELECT ticker, close_ts, js FROM markets WHERE close_ts >= ? "
-                         "ORDER BY close_ts", (start_ts,)).fetchall()
+    for coin in coins:
+        fetch_market_list(COINS[coin]["series"], start_ts)
+    prefixes = tuple(COINS[c]["series"] + "-" for c in coins)
+    rows = [r for r in cache.execute("SELECT ticker, close_ts, js FROM markets WHERE close_ts >= ? "
+                                     "ORDER BY close_ts", (start_ts,)).fetchall()
+            if r[0].startswith(prefixes)]
     have = {r[0] for r in cache.execute("SELECT ticker FROM candles")}
     todo = [r for r in rows if r[0] not in have]
-    for i, (tk, ct, js) in enumerate(todo):
+    if todo:
+        print(f"Downloading minute prices for {len(todo)} markets "
+              f"(roughly {max(1, round(len(todo) / MAX_RPS / 60))} min the first time; cached after that)")
+
+    def job(row):
+        tk, ct, js = row
         m = json.loads(js)
         ot = iso_to_ts(m["open_time"]) if m.get("open_time") else ct - 900
-        progress(f"Downloading market prices... {i+1}/{len(todo)}  {tk}")
-        cache.execute("INSERT OR REPLACE INTO candles VALUES(?,?)",
-                      (tk, json.dumps(fetch_candles(tk, ot - 60, ct))))
-        if i % 20 == 0: cache.commit()
+        try:
+            return tk, fetch_candles(tk, ot - 60, ct)
+        except Exception:
+            return tk, None                      # leave it uncached; a re-run retries it
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        for fut in as_completed([ex.submit(job, r) for r in todo]):
+            tk, cs = fut.result()
+            done += 1
+            if cs is not None:
+                cache.execute("INSERT OR REPLACE INTO candles VALUES(?,?)", (tk, json.dumps(cs)))
+            if done % 25 == 0:
+                cache.commit()
+            progress(f"Downloading market prices... {done}/{len(todo)}  {tk}")
     cache.commit()
     if todo: print()
-    fetch_btc(start_ts - 3600, end_ts)
+    for coin in coins:
+        fetch_spot(COINS[coin]["product"], start_ts - 3600, end_ts)
     return start_ts
 
 
@@ -189,12 +248,16 @@ def ohlc_close(c, key):
     return x
 
 
-def load_windows(start_ts):
-    btc = dict(cache.execute("SELECT ts, close FROM btc"))
+def load_windows(start_ts, coins=tuple(COINS)):
+    spots = {c: dict(cache.execute("SELECT ts, close FROM spot WHERE product=?", (COINS[c]["product"],)))
+             for c in coins}
     out = []
     for tk, ct, js, cjs in cache.execute(
             "SELECT m.ticker, m.close_ts, m.js, c.js FROM markets m JOIN candles c "
             "USING(ticker) WHERE m.close_ts >= ? ORDER BY m.close_ts", (start_ts,)):
+        coin = coin_of(tk)
+        if coin not in spots: continue
+        btc = spots[coin]                      # this coin's minute prices (name kept from v1)
         m, cs = json.loads(js), json.loads(cjs)
         if not cs: continue
         strike = num(m.get("floor_strike")) or num(m.get("functional_strike"))
@@ -228,7 +291,7 @@ def load_windows(start_ts):
                      "ya_lo": ohlc_field(c, "yes_ask", "low") if c else None,
                      "yb_hi": ohlc_field(c, "yes_bid", "high") if c else None,
                      "btc": btc.get(ct), "sigma": None})
-        out.append({"ticker": tk, "close_ts": ct, "strike": strike, "result": res, "mins": mins})
+        out.append({"ticker": tk, "coin": coin, "close_ts": ct, "strike": strike, "result": res, "mins": mins})
     return out
 
 
@@ -340,15 +403,21 @@ def run(windows, seed=7):
                 if got["filled"]:
                     pnl = (CONTRACTS if win else 0) - CONTRACTS * got["price"]   # no fee
                     trades.append({"t": w["close_ts"], "side": got["side"], "price": got["price"],
-                                   "fee": 0.0, "win": win, "pnl": pnl, "left": got["left"], "p": None})
+                                   "fee": 0.0, "win": win, "pnl": pnl, "left": got["left"], "p": None,
+                                   "coin": w["coin"]})
                 continue
             side, ask, left, p = got
             price = min(ask + SLIPPAGE, 0.99)
             f = fee(price)
             pnl = (CONTRACTS if side == w["result"] else 0) - CONTRACTS * price - f
             trades.append({"t": w["close_ts"], "side": side, "price": price, "fee": f,
-                           "win": side == w["result"], "pnl": pnl, "left": left, "p": p})
+                           "win": side == w["result"], "pnl": pnl, "left": left, "p": p,
+                           "coin": w["coin"]})
         s = summarize(name, trades)
+        s["by_coin"] = {}
+        for c in sorted({t["coin"] for t in trades}):
+            ct_ = [t for t in trades if t["coin"] == c]
+            s["by_coin"][c] = {"n": len(ct_), "per": sum(t["pnl"] for t in ct_) / len(ct_) / CONTRACTS * 100}
         if orders:
             f_ = [o for o in orders if o["filled"]]; u_ = [o for o in orders if not o["filled"]]
             s["maker"] = {"placed": len(orders), "fill_rate": len(f_) / len(orders),
@@ -416,7 +485,10 @@ def brier(windows, left=5):
 
 # ------------------------------ report --------------------------------------
 def print_report(res, b, windows, days):
-    print(f"\nBacktest: {len(windows)} settled {SERIES} windows over ~{days} days")
+    counts = {}
+    for w in windows: counts[w["coin"]] = counts.get(w["coin"], 0) + 1
+    print(f"\nBacktest: {len(windows)} settled 15-min windows over ~{days} days "
+          f"({', '.join(f'{c} {n}' for c, n in counts.items())})")
     print(f"Assumes {CONTRACTS} contracts/order, {SLIPPAGE*100:.0f}c slippage, Kalshi taker fees, "
           f"every order fills.\n")
     print(f"{'Strategy':44s} {'Trades':>6s} {'Win%':>6s} {'AvgPx':>6s} {'c/contract':>11s} "
@@ -435,6 +507,16 @@ def print_report(res, b, windows, days):
                   f"filled won {pct(m['win_filled']):>6s}  vs unfilled {pct(m['win_unfilled']):>6s}"
                   + ("   <- adverse selection" if m['win_filled'] is not None and m['win_unfilled'] is not None
                      and m['win_filled'] < m['win_unfilled'] else ""))
+    coins = sorted({c for s in res for c in s.get("by_coin", {})}, key=lambda c: list(COINS).index(c) if c in COINS else 99)
+    if len(coins) > 1:
+        print("\nBy coin (cents per contract, trades):")
+        print(f"{'Strategy':44s} " + " ".join(f"{c:>13s}" for c in coins))
+        for s in res:
+            bc = s.get("by_coin", {})
+            print(f"{s['name']:44s} " + " ".join(
+                f"{bc[c]['per']:+7.2f}c {bc[c]['n']:>4d}" if c in bc else f"{'--':>13s}" for c in coins))
+        print("(Coins move together, so don't treat 5 coins as 5x the evidence. A strategy that")
+        print(" only works on one coin is more likely luck than one that works on most of them.)")
     if b:
         print(f"\nPrediction quality at 5 min left (Brier, lower=better, {b['n']} windows): "
               f"market {b['market']:.4f} vs model {b['model']:.4f}")
@@ -506,6 +588,14 @@ def html_report(res, b, windows, days, wf=None, path="backtest_report.html"):
         f"<td class='v {'r' if s['maker']['win_filled'] is not None and s['maker']['win_unfilled'] is not None and s['maker']['win_filled'] < s['maker']['win_unfilled'] else 'g'}'>"
         f"{'adverse selection: fills lose more' if s['maker']['win_filled'] is not None and s['maker']['win_unfilled'] is not None and s['maker']['win_filled'] < s['maker']['win_unfilled'] else 'no adverse selection seen'}</td></tr>"
         for s in mk)
+    bc_coins = sorted({c for s in res for c in s.get("by_coin", {})},
+                      key=lambda c: list(COINS).index(c) if c in COINS else 99)
+    bc_html = ("<table><tr><th>Strategy</th>" + "".join(f"<th>{c}</th>" for c in bc_coins) + "</tr>" +
+               "".join("<tr><td>" + s["name"] + "</td>" + "".join(
+                   (f"<td class='{'g' if s['by_coin'][c]['per'] > 0 else 'r'}'>{s['by_coin'][c]['per']:+.2f}c"
+                    f"<br><span class='dim'>{s['by_coin'][c]['n']} trades</span></td>")
+                   if c in s.get("by_coin", {}) else "<td>--</td>" for c in bc_coins) + "</tr>" for s in res)
+               + "</table>") if len(bc_coins) > 1 else "<p class='dim'>Only one coin in this run.</p>"
     best = max(res, key=lambda s: s["per"] if s["n"] >= 30 else -1e9)
     any_edge = any("REAL" in s["verdict"] for s in res)
     headline = ("At least one strategy shows a statistically real edge in this sample. Re-run on a "
@@ -515,7 +605,7 @@ def html_report(res, b, windows, days, wf=None, path="backtest_report.html"):
                 "No strategy shows a reliable edge after fees in this sample. The best one "
                 f"(<b>{best['name']}</b>, {best['per']:+.2f}c per contract) is within the range luck produces.")
     html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Kalshi BTC 15m backtest</title><style>
+<title>Kalshi crypto 15m backtest</title><style>
 :root{{--bg:#0b0f14;--card:#121821;--line:#1f2a37;--txt:#d6e2ee;--dim:#7d8fa3;--g:#2fd38a;--r:#ff5c6c}}
 body{{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 ui-monospace,Consolas,monospace}}
 .wrap{{max-width:1150px;margin:0 auto;padding:20px}}h1{{font-size:16px;letter-spacing:.08em}}
@@ -525,7 +615,7 @@ table{{width:100%;border-collapse:collapse;font-size:12px}}td,th{{padding:7px 8p
 th{{color:var(--dim);font-weight:normal}}td:first-child,th:first-child{{text-align:left}}.v{{text-align:left}}
 .g{{color:var(--g)}}.r{{color:var(--r)}}.dim{{color:var(--dim)}}canvas{{width:100%;display:block}}
 </style></head><body><div class="wrap">
-<h1>KALSHI // BTC 15-MIN // BACKTEST</h1>
+<h1>KALSHI // CRYPTO 15-MIN // BACKTEST</h1>
 <div class="dim">{len(windows)} settled windows, {span}. {CONTRACTS} contracts per order, {SLIPPAGE*100:.0f}c slippage,
 Kalshi taker fees, assumes every order fills (real fills are worse).</div>
 <div class="card"><div class="k">Bottom line</div>{headline}</div>
@@ -533,6 +623,8 @@ Kalshi taker fees, assumes every order fills (real fills are worse).</div>
 <div class="dim">Each bar is where the true profit per contract probably lies. A bar crossing the line = could be luck.</div></div>
 <div class="card"><div class="k">Results</div><table><tr><th>Strategy</th><th>Trades</th><th>Win %</th><th>Avg price</th>
 <th>Per contract</th><th>95% range</th><th>Total</th><th>Fees</th><th class="v">Verdict</th></tr>{rows}</table></div>
+<div class="card"><div class="k">By coin: profit per contract</div>{bc_html}
+<div class="dim">Coins move together, so this isn't 5x the evidence. A strategy that works on most coins is more believable than one that works on just one.</div></div>
 <div class="card"><div class="k">Walk-forward check: pick on older data, judge on newer data</div>{wf_html}</div>
 <div class="card"><div class="k">Maker orders: how often resting bids fill, and whether fills are the bad ones</div>
 <table><tr><th>Strategy</th><th>Bids</th><th>Filled</th><th>Filled won</th><th>Unfilled would have won</th><th class="v">Read</th></tr>{mk_html}</table>
@@ -567,15 +659,20 @@ function cv(id,h){{const c=document.getElementById(id),d=window.devicePixelRatio
 
 # ------------------------------ main ----------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description="Backtest Kalshi BTC 15-min strategies")
+    ap = argparse.ArgumentParser(description="Backtest Kalshi crypto 15-min strategies")
     ap.add_argument("--days", type=int, default=14, help="how many days back to test (default 14)")
+    ap.add_argument("--coins", default=",".join(COINS),
+                    help=f"comma-separated coins to test (default {','.join(COINS)})")
     ap.add_argument("--offline", action="store_true", help="use cached data only, no downloads")
     ap.add_argument("--no-open", action="store_true", help="don't open the report in a browser")
     a = ap.parse_args()
+    coins = [c.strip().upper() for c in a.coins.split(",") if c.strip().upper() in COINS]
+    if not coins:
+        print(f"No known coins in --coins. Choose from {', '.join(COINS)}."); return
     start = time.time() - a.days * 86400
     if not a.offline:
-        start = download(a.days)
-    windows = load_windows(start)
+        start = download(a.days, coins)
+    windows = load_windows(start, coins)
     if not windows:
         print("No settled windows with price data found. Check your internet connection, "
               "or paste the output above to Claude.")
