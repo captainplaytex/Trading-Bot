@@ -28,12 +28,15 @@ python3 kalshi_paper.py                  # paper trader -> http://localhost:8765
 
 ## Strategies
 
-**Paper trader** (`kalshi_paper.py`) runs two side by side:
+**Paper trader** (`kalshi_paper.py`) runs three side by side:
 
-- `fav1m`: with about 1 minute left, buys whichever side the market favors.
+- `fav1m`: with about 1 minute left, buys whichever side the market favors, paying the ask plus the taker fee.
+- `fav1m_maker`: the same idea as a **resting limit order**. With 1–2 minutes left it bids 1¢ under the favorite's ask, and it counts as filled only if the ask later drops **below** that bid. Maker fills pay no fee on KXBTC15M. The dashboard also shows whether filled bids win less often than unfilled ones would have. That's "adverse selection": the market only fills you when you're about to be wrong.
 - `coinflip`: picks a random side once per window. This is the baseline. If a strategy can't beat it, it has no edge.
 
-**Backtester** (`kalshi_backtest.py`) tests 11 variants: coin flip, buy the favorite at 10/5/2/1 minutes left, heavy favorites at 90-97¢, and a volatility model at several edge thresholds. Add your own in the `STRATEGIES` list.
+**Backtester** (`kalshi_backtest.py`) tests 14 variants: coin flip, buy the favorite at 10/5/2/1 minutes left, heavy favorites at 90-97¢, **maker (resting bid) versions** of the favorite strategies, and a volatility model at several edge thresholds. Add your own in the `STRATEGIES` list.
+
+It also runs a **walk-forward check**: it splits the data into an older and a newer half, picks the best strategy on the older half only, and reports how that pick did on the newer half. Trust the newer-half number. The older-half number is where the strategy was chosen, so it's flattered by luck.
 
 Settings such as contracts per trade, fees, slippage and trade windows are at the top of each script.
 
@@ -58,7 +61,8 @@ Wait for **at least 100 settled trades** before drawing conclusions. If you test
 
 ## Notes
 
-- Paper fills assume you always get the quoted ask (plus 1¢ slippage in the backtest). Real fills are worse.
+- Taker fills assume you always get the quoted ask (plus 1¢ slippage in the backtest). Real fills are worse.
+- Maker fills are simulated conservatively (the price must trade *through* your bid), but they still ignore your place in the queue. Treat a maker result as an upper bound until it's confirmed with small real orders.
 - Local data (`*.db`) and reports stay on your own computer and are not committed (see `kalshi/.gitignore`).
 - Unlike the Alpaca bots in this repo, this folder needs no API keys or `secrets.env`.
 - This is for research only and is not financial advice.

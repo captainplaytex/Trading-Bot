@@ -9,6 +9,13 @@ replays a set of strategies against them with Kalshi's real fees.
 It answers one question: "Would any of these have made money, and is the
 result real or just luck?"
 
+Two honesty checks are built in:
+  * Maker strategies rest a bid 1c under the ask and count as filled only if
+    the ask later trades THROUGH that price (touching it isn't enough).
+  * Walk-forward: every strategy is also scored separately on the older and
+    newer half of the data. The best strategy is picked on the older half and
+    judged only on the newer half, which it was never chosen on.
+
 Run:    python kalshi_backtest.py              (last 14 days, default)
         python kalshi_backtest.py --days 30
 Output: a report in your terminal + backtest_report.html (opens in browser)
@@ -166,6 +173,14 @@ def download(days):
 
 
 # ------------------------------ build windows -------------------------------
+def ohlc_field(c, key, field):
+    v = c.get(key) or {}
+    x = num(v.get(f"{field}_dollars"))
+    if x is None and v.get(field) is not None:
+        x = num(v.get(field)) / 100
+    return x
+
+
 def ohlc_close(c, key):
     v = c.get(key) or {}
     x = num(v.get("close_dollars"))
@@ -197,9 +212,22 @@ def load_windows(start_ts):
             rets = [math.log(btc[t - 60*k] / btc[t - 60*(k+1)]) for k in range(30)
                     if btc.get(t - 60*k) and btc.get(t - 60*(k+1))]
             sig = math.sqrt(sum(r*r for r in rets) / (60 * len(rets))) if len(rets) >= 10 else None
+            # this minute's extremes (for maker fills): lowest YES ask, highest YES bid
+            ya_lo = ohlc_field(c, "yes_ask", "low") if c else None
+            yb_hi = ohlc_field(c, "yes_bid", "high") if c else None
             mins.append({"left": left, "t": t, "yes_bid": yb, "yes_ask": ya,
                          "no_ask": (1 - yb) if yb is not None else None,
+                         "no_bid": (1 - ya) if ya is not None else None,
+                         "ya_lo": ya_lo, "yb_hi": yb_hi,
                          "btc": btc.get(t), "sigma": sig})
+        # final minute (0 left) extremes too, so a bid can still fill in the last minute
+        c = by_t.get(ct)
+        mins.append({"left": 0, "t": ct, "yes_bid": yb, "yes_ask": ya,
+                     "no_ask": (1 - yb) if yb is not None else None,
+                     "no_bid": (1 - ya) if ya is not None else None,
+                     "ya_lo": ohlc_field(c, "yes_ask", "low") if c else None,
+                     "yb_hi": ohlc_field(c, "yes_bid", "high") if c else None,
+                     "btc": btc.get(ct), "sigma": None})
         out.append({"ticker": tk, "close_ts": ct, "strike": strike, "result": res, "mins": mins})
     return out
 
@@ -238,6 +266,30 @@ def s_favorite(entry, lo=0.0, hi=1.0):
     return f
 
 
+def s_maker_favorite(entry, lo=0.0, hi=1.0, improve=0.01):
+    """Rest a bid for the favorite `improve` under its ask (never below its bid).
+    Filled only if, in a LATER minute, the favorite's ask trades below our bid.
+    For a NO bid at q, that means the YES bid rose above 1 - q."""
+    def f(w, rng):
+        rows = w["mins"]
+        i = next((k for k, r in enumerate(rows) if r["left"] == entry), None)
+        if i is None: return None
+        r = rows[i]
+        if not (tradable(r["yes_ask"]) and tradable(r["no_ask"])) or r["yes_bid"] is None: return None
+        side = "yes" if r["yes_ask"] >= r["no_ask"] else "no"
+        ask, bid = (r["yes_ask"], r["yes_bid"]) if side == "yes" else (r["no_ask"], r["no_bid"])
+        limit = round(max(bid, ask - improve), 2)
+        if not (lo <= limit <= hi): return None
+        filled = False
+        for later in rows[i + 1:]:
+            if side == "yes" and later["ya_lo"] is not None and later["ya_lo"] < limit - 1e-9:
+                filled = True; break
+            if side == "no" and later["yb_hi"] is not None and later["yb_hi"] > 1 - limit + 1e-9:
+                filled = True; break
+        return {"maker": True, "side": side, "price": limit, "filled": filled, "left": entry}
+    return f
+
+
 def s_model(edge, lo_left, hi_left):
     def f(w, rng):
         for r in w["mins"]:
@@ -261,6 +313,9 @@ STRATEGIES = [
     ("Buy favorite @ 2 min left",                  s_favorite(2)),
     ("Buy heavy favorite 90-97c @ 2 min left",     s_favorite(2, 0.90, 0.97)),
     ("Buy favorite @ 1 min left",                  s_favorite(1)),
+    ("MAKER: favorite bid 1c under ask @ 2 min",   s_maker_favorite(2)),
+    ("MAKER: favorite bid 1c under ask @ 1 min",   s_maker_favorite(1)),
+    ("MAKER: heavy fav 90-97c bid @ 2 min",        s_maker_favorite(2, 0.90, 0.97)),
     ("Model, 3c edge, 5-12 min left",              s_model(0.03, 5, 12)),
     ("Model, 5c edge, 5-12 min left",              s_model(0.05, 5, 12)),
     ("Model, 8c edge, 5-12 min left",              s_model(0.08, 5, 12)),
@@ -274,19 +329,50 @@ def run(windows, seed=7):
     rng = random.Random(seed)
     results = []
     for name, strat in STRATEGIES:
-        trades = []
+        trades, orders = [], []
         for w in windows:
             if w["result"] not in ("yes", "no"): continue
             got = strat(w, rng)
             if not got: continue
+            if isinstance(got, dict):                       # maker order
+                win = got["side"] == w["result"]
+                orders.append({"filled": got["filled"], "win": win})
+                if got["filled"]:
+                    pnl = (CONTRACTS if win else 0) - CONTRACTS * got["price"]   # no fee
+                    trades.append({"t": w["close_ts"], "side": got["side"], "price": got["price"],
+                                   "fee": 0.0, "win": win, "pnl": pnl, "left": got["left"], "p": None})
+                continue
             side, ask, left, p = got
             price = min(ask + SLIPPAGE, 0.99)
             f = fee(price)
             pnl = (CONTRACTS if side == w["result"] else 0) - CONTRACTS * price - f
             trades.append({"t": w["close_ts"], "side": side, "price": price, "fee": f,
                            "win": side == w["result"], "pnl": pnl, "left": left, "p": p})
-        results.append(summarize(name, trades))
+        s = summarize(name, trades)
+        if orders:
+            f_ = [o for o in orders if o["filled"]]; u_ = [o for o in orders if not o["filled"]]
+            s["maker"] = {"placed": len(orders), "fill_rate": len(f_) / len(orders),
+                          "win_filled": sum(o["win"] for o in f_) / len(f_) if f_ else None,
+                          "win_unfilled": sum(o["win"] for o in u_) / len(u_) if u_ else None}
+        results.append(s)
     return results
+
+
+def walk_forward(windows):
+    """Split by time. Pick the best strategy on the OLDER half (30+ trades),
+    then report how it did on the NEWER half, which it wasn't picked on."""
+    if len(windows) < 60:
+        return None
+    mid = len(windows) // 2
+    old, new = run(windows[:mid]), run(windows[mid:])
+    cands = [s for s in old if s["n"] >= 30]
+    if not cands:
+        return None
+    best = max(cands, key=lambda s: s["per"])
+    best_new = next(s for s in new if s["name"] == best["name"])
+    split_ts = windows[mid]["close_ts"]
+    return {"split_ts": split_ts, "old": old, "new": new, "best": best["name"],
+            "best_old": best, "best_new": best_new}
 
 
 def summarize(name, trades):
@@ -340,11 +426,37 @@ def print_report(res, b, windows, days):
             print(f"{s['name']:44s} {0:6d}"); continue
         print(f"{s['name']:44s} {s['n']:6d} {s['win']*100:5.1f}% {s['price']*100:5.1f}c "
               f"{s['per']:+10.2f}c  {s['lo']:+6.2f}..{s['hi']:+6.2f}c {s['pnl']:+9.2f}  {s['verdict']}")
+    makers = [s for s in res if s.get("maker")]
+    if makers:
+        print("\nMaker orders (resting bids; fill = ask traded THROUGH the bid; no fee):")
+        for s in makers:
+            m = s["maker"]
+            print(f"   {s['name']:44s} {m['placed']:5d} bids  {pct(m['fill_rate']):>6s} filled   "
+                  f"filled won {pct(m['win_filled']):>6s}  vs unfilled {pct(m['win_unfilled']):>6s}"
+                  + ("   <- adverse selection" if m['win_filled'] is not None and m['win_unfilled'] is not None
+                     and m['win_filled'] < m['win_unfilled'] else ""))
     if b:
         print(f"\nPrediction quality at 5 min left (Brier, lower=better, {b['n']} windows): "
               f"market {b['market']:.4f} vs model {b['model']:.4f}")
     print("\n'95% range' = where the true profit per contract probably lies. If it straddles 0,")
     print("the result is indistinguishable from luck. Only a range fully above 0 suggests an edge.")
+
+
+def print_walk_forward(wf):
+    if not wf:
+        print("\nWalk-forward: not enough data (needs 60+ windows and a strategy with 30+ trades per half).")
+        return
+    d = datetime.fromtimestamp(wf["split_ts"]).strftime("%b %d %H:%M")
+    print(f"\nWALK-FORWARD (older half vs newer half, split at {d}):")
+    print(f"{'Strategy':44s} {'older c/ct':>11s} {'newer c/ct':>11s}")
+    for o, n in zip(wf["old"], wf["new"]):
+        mark = "  <- picked on older half" if o["name"] == wf["best"] else ""
+        print(f"{o['name']:44s} {o['per']:+10.2f}c {n['per']:+10.2f}c{mark}")
+    bn = wf["best_new"]
+    print(f"\nPicked on older half: {wf['best']} ({wf['best_old']['per']:+.2f}c/contract).")
+    print(f"On the newer half it made {bn['per']:+.2f}c/contract over {bn['n']} trades "
+          f"(95% range {bn['lo']:+.2f} to {bn['hi']:+.2f}c) -> {bn['verdict']}")
+    print("Only the newer-half number is an honest estimate; the older half is where it was chosen.")
 
 
 def pct(v):
@@ -355,7 +467,7 @@ def cents(v):
     return "" if v is None else f"{v*100:.1f}c"
 
 
-def html_report(res, b, windows, days, path="backtest_report.html"):
+def html_report(res, b, windows, days, wf=None, path="backtest_report.html"):
     rows = "".join(
         f"<tr><td>{s['name']}</td><td>{s['n']}</td>"
         f"<td>{pct(s['win'])}</td><td>{cents(s['price'])}</td>"
@@ -373,6 +485,27 @@ def html_report(res, b, windows, days, path="backtest_report.html"):
     bt = (f"Market price: <b>{b['market']:.4f}</b> &nbsp; Model: <b>{b['model']:.4f}</b> "
           f"({b['n']} windows) - <span class='{'g' if b['model']<b['market'] else 'r'}'>"
           f"{'model predicts better' if b['model']<b['market'] else 'the market predicts better than the model'}</span>") if b else "n/a"
+    if wf:
+        bn = wf["best_new"]
+        wrows = "".join(
+            f"<tr><td>{o['name']}{' <b>(picked)</b>' if o['name'] == wf['best'] else ''}</td>"
+            f"<td class='{'g' if o['per']>0 else 'r'}'>{o['per']:+.2f}c</td>"
+            f"<td class='{'g' if n['per']>0 else 'r'}'>{n['per']:+.2f}c</td></tr>"
+            for o, n in zip(wf["old"], wf["new"]))
+        wf_html = (f"<p>Best on the <b>older half</b>: <b>{wf['best']}</b> ({wf['best_old']['per']:+.2f}c/contract). "
+                   f"On the <b>newer half</b>, which it was never picked on: "
+                   f"<b class='{'g' if bn['lo']>0 else 'r' if bn['hi']<0 else ''}'>{bn['per']:+.2f}c/contract</b> "
+                   f"over {bn['n']} trades (95% range {bn['lo']:+.2f} to {bn['hi']:+.2f}c): {bn['verdict']}.</p>"
+                   f"<table><tr><th>Strategy</th><th>Older half</th><th>Newer half</th></tr>{wrows}</table>")
+    else:
+        wf_html = "<p class='dim'>Not enough data for a walk-forward split (needs 60+ windows).</p>"
+    mk = [s for s in res if s.get("maker")]
+    mk_html = "".join(
+        f"<tr><td>{s['name']}</td><td>{s['maker']['placed']}</td><td>{pct(s['maker']['fill_rate'])}</td>"
+        f"<td>{pct(s['maker']['win_filled'])}</td><td>{pct(s['maker']['win_unfilled'])}</td>"
+        f"<td class='v {'r' if s['maker']['win_filled'] is not None and s['maker']['win_unfilled'] is not None and s['maker']['win_filled'] < s['maker']['win_unfilled'] else 'g'}'>"
+        f"{'adverse selection: fills lose more' if s['maker']['win_filled'] is not None and s['maker']['win_unfilled'] is not None and s['maker']['win_filled'] < s['maker']['win_unfilled'] else 'no adverse selection seen'}</td></tr>"
+        for s in mk)
     best = max(res, key=lambda s: s["per"] if s["n"] >= 30 else -1e9)
     any_edge = any("REAL" in s["verdict"] for s in res)
     headline = ("At least one strategy shows a statistically real edge in this sample. Re-run on a "
@@ -400,6 +533,10 @@ Kalshi taker fees, assumes every order fills (real fills are worse).</div>
 <div class="dim">Each bar is where the true profit per contract probably lies. A bar crossing the line = could be luck.</div></div>
 <div class="card"><div class="k">Results</div><table><tr><th>Strategy</th><th>Trades</th><th>Win %</th><th>Avg price</th>
 <th>Per contract</th><th>95% range</th><th>Total</th><th>Fees</th><th class="v">Verdict</th></tr>{rows}</table></div>
+<div class="card"><div class="k">Walk-forward check: pick on older data, judge on newer data</div>{wf_html}</div>
+<div class="card"><div class="k">Maker orders: how often resting bids fill, and whether fills are the bad ones</div>
+<table><tr><th>Strategy</th><th>Bids</th><th>Filled</th><th>Filled won</th><th>Unfilled would have won</th><th class="v">Read</th></tr>{mk_html}</table>
+<div class="dim">A bid counts as filled only if the ask later trades <i>through</i> it. If filled bids win less often than unfilled ones, the market is only giving you fills when you're wrong.</div></div>
 <div class="card"><div class="k">Cumulative P&amp;L - baseline vs best 3 strategies</div><canvas id="eq" style="height:260px"></canvas><div id="leg" class="dim"></div></div>
 <div class="card"><div class="k">Who predicts better at 5 min left? (Brier score, lower = better)</div>{bt}</div>
 </div><script>
@@ -445,8 +582,10 @@ def main():
         return
     res = run(windows)
     b = brier(windows)
+    wf = walk_forward(windows)
     print_report(res, b, windows, a.days)
-    path = html_report(res, b, windows, a.days)
+    print_walk_forward(wf)
+    path = html_report(res, b, windows, a.days, wf)
     print(f"\nReport saved: {os.path.abspath(path)}")
     if not a.no_open:
         webbrowser.open("file://" + os.path.abspath(path))
