@@ -1,0 +1,4 @@
+# Kalshi local data - stays on each computer
+*.db
+*.db-journal
+backtest_report.html
