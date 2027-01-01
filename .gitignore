@@ -1,0 +1,41 @@
+# --- Secrets (never commit) ---
+secrets.env
+secrets.env.txt
+.env
+*.env
+Backup-codes-*.txt
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+
+# --- Logs ---
+*.log
+
+# --- Bot runtime state (regenerated every run) ---
+bot_state.json
+options_state*.json
+trade_registry.json
+recap_sent_date.txt
+eod_prices.csv
+
+# --- Generated outputs ---
+report.html
+terminal-ui.html
+options_decisions*.csv
+
+# --- Large binaries / reference docs ---
+*.exe
+*.pdf
+
+# --- OS / IDE ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.code-workspace

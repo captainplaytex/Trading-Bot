@@ -1,0 +1,7 @@
+date_utc,trade_id,symbol,kind,qty,entry_date,entry_price,capital_required,capital_per_contract,profit_per_contract,price,unrealized_pnl,realized_pnl,status,close_reason
+12/31/2026,QQQ270219P00680000/QQQ270219P00630000,QQQ,put debit spread,5,12/31/2026,18.14,9070,,,18.55,,205,closed,stop loss
+12/31/2026,SPY270219P00750000/SPY270219P00715000,SPY,put spread,8,12/30/2026,11.4,,,,18.35,5560,,open,
+12/31/2026,TLT270219P00074000/TLT270219P00077000,TLT,put credit spread,45,12/31/2026,0.69,,,,0.61,-360,,open,
+2026-12-31,SPY270219P00750000/SPY270219P00715000,SPY,put debit spread,8,2026-12-31,11.40,9120.00,1140.00,+561.00,17.01,,+4488.00,closed,stop loss
+2026-12-31,TLT270219P00074000/TLT270219P00077000,TLT,put credit spread,45,2026-12-31,0.69,,,-1.50,0.68,-67.50,,open,
+2026-12-31,XLK270219P00130000/XLK270219P00155000,XLK,put credit spread,4,2026-12-31,3.28,,,-15.00,3.13,-60.00,,open,
